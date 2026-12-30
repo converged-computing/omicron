@@ -179,6 +179,7 @@ pub struct ControlPlaneStarter<'a, N: NexusServer> {
     pub clickhouse: Option<dev::clickhouse::ClickHouseDeployment>,
     pub sled_agents: Vec<ControlPlaneTestContextSledAgent>,
     sled_index_allocator: SledIndexAllocator,
+    sled_size: SimSledSize,
     pub oximeter: Option<Oximeter>,
     pub producer: Option<ProducerServer>,
     pub gateway: BTreeMap<SwitchSlot, GatewayTestContext>,
@@ -249,6 +250,7 @@ impl<'a, N: NexusServer> ControlPlaneStarter<'a, N> {
             clickhouse: None,
             sled_agents: vec![],
             sled_index_allocator: SledIndexAllocator::new(),
+            sled_size: SimSledSize::default(),
             oximeter: None,
             producer: None,
             gateway: BTreeMap::new(),
@@ -451,6 +453,12 @@ impl<'a, N: NexusServer> ControlPlaneStarter<'a, N> {
             self.sp_sim_config_file,
         );
         self.sp_sim_config_file = sp_sim_config_file;
+    }
+
+    /// Sets the hardware that the simulated sleds started after this report
+    /// to Nexus.
+    pub fn set_sled_size(&mut self, sled_size: SimSledSize) {
+        self.sled_size = sled_size;
     }
 
     pub fn set_min_gimlet_sps(&mut self, min_gimlet_sps: usize) {
@@ -1061,6 +1069,7 @@ impl<'a, N: NexusServer> ControlPlaneStarter<'a, N> {
             sim_mode,
             SledCpuFamily::AmdMilan,
             sled_role,
+            self.sled_size,
             &self.simulated_upstairs,
             sim::NexusRegistration::WaitForCompletion,
         )
@@ -1204,6 +1213,7 @@ impl<'a, N: NexusServer> ControlPlaneStarter<'a, N> {
             sim_mode,
             SledCpuFamily::AmdMilan,
             SledRole::Gimlet,
+            self.sled_size,
             &self.simulated_upstairs,
             sim::NexusRegistration::WaitForCompletion,
         )
@@ -2198,6 +2208,30 @@ impl SledIndexAllocator {
     }
 }
 
+/// The hardware a simulated sled reports to Nexus.
+///
+/// The default is the small sled of the test suite. `omicron-dev run-all`
+/// can ask for another size, to stand up a simulated rack with the sleds of a
+/// real one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimSledSize {
+    pub hardware_threads: u32,
+    /// Bytes of memory the sled has.
+    pub physical_ram: u64,
+    /// Bytes of memory set aside for guests.
+    pub reservoir_ram: u64,
+}
+
+impl Default for SimSledSize {
+    fn default() -> Self {
+        SimSledSize {
+            hardware_threads: sim::TEST_HARDWARE_THREADS,
+            physical_ram: sim::TEST_PHYSICAL_RAM,
+            reservoir_ram: sim::TEST_RESERVOIR_RAM,
+        }
+    }
+}
+
 /// Starts a simulated sled agent
 ///
 /// Note: you should probably use the `extra_sled_agents` macro parameter on
@@ -2215,6 +2249,7 @@ pub(crate) async fn start_sled_agent(
     sim_mode: sim::SimMode,
     cpu_family: SledCpuFamily,
     sled_role: SledRole,
+    sled_size: SimSledSize,
     simulated_upstairs: &Arc<sim::SimulatedUpstairs>,
     nexus_registration: sim::NexusRegistration,
 ) -> Result<sim::Server, String> {
@@ -2224,7 +2259,7 @@ pub(crate) async fn start_sled_agent(
     let baseboard_serial =
         gateway_test_utils::setup::sim_gimlet_serial(sled_index);
 
-    let config = sim::Config::for_testing_with_baseboard(
+    let mut config = sim::Config::for_testing_with_baseboard(
         id,
         rack_id,
         sim_mode,
@@ -2234,6 +2269,9 @@ pub(crate) async fn start_sled_agent(
         Some(baseboard_serial),
         sled_role,
     );
+    config.hardware.hardware_threads = sled_size.hardware_threads;
+    config.hardware.physical_ram = sled_size.physical_ram;
+    config.hardware.reservoir_ram = sled_size.reservoir_ram;
     start_sled_agent_with_config(
         log,
         &config,

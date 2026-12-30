@@ -11,6 +11,7 @@ use gateway_test_utils::setup::DEFAULT_SP_SIM_CONFIG;
 use libc::SIGINT;
 use nexus_config::NexusConfig;
 use nexus_test_interface::NexusServer;
+use nexus_test_utils::SimSledSize;
 use nexus_test_utils::resource_helpers::DiskTest;
 use signal_hook_tokio::Signals;
 use std::fs;
@@ -58,6 +59,18 @@ struct RunAllArgs {
     /// Override the nexus configuration file.
     #[clap(long, default_value = DEFAULT_NEXUS_CONFIG)]
     nexus_config: Utf8PathBuf,
+    /// How many simulated sleds to start.
+    #[clap(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    sleds: u16,
+    /// Hardware threads each simulated sled reports.
+    #[clap(long, default_value_t = SimSledSize::default().hardware_threads)]
+    sled_threads: u32,
+    /// GiB of memory each simulated sled reports.
+    #[clap(long, default_value_t = SimSledSize::default().physical_ram >> 30)]
+    sled_ram_gib: u64,
+    /// GiB of memory each simulated sled sets aside for guests.
+    #[clap(long, default_value_t = SimSledSize::default().reservoir_ram >> 30)]
+    sled_reservoir_gib: u64,
 }
 
 impl RunAllArgs {
@@ -91,7 +104,16 @@ impl RunAllArgs {
         println!("omicron-dev: setting up all services ... ");
         let cptestctx = nexus_test_utils::omicron_dev_setup_with_config::<
             omicron_nexus::Server,
-        >(&mut config, 0, self.gateway_config.clone())
+        >(
+            &mut config,
+            self.sleds - 1,
+            SimSledSize {
+                hardware_threads: self.sled_threads,
+                physical_ram: self.sled_ram_gib << 30,
+                reservoir_ram: self.sled_reservoir_gib << 30,
+            },
+            self.gateway_config.clone(),
+        )
         .await
         .context("error setting up services")?;
 
@@ -126,10 +148,12 @@ impl RunAllArgs {
             "omicron-dev: nexus lockstep API:     {:?}",
             cptestctx.server.get_http_server_lockstep_address(),
         );
-        println!(
-            "omicron-dev: sled agent API:         http://{:?}",
-            cptestctx.sled_agents[0].local_addr(),
-        );
+        for sled_agent in &cptestctx.sled_agents {
+            println!(
+                "omicron-dev: sled agent API:         http://{:?}",
+                sled_agent.local_addr(),
+            );
+        }
         println!(
             "omicron-dev: cockroachdb pid:        {}",
             cptestctx.database.pid(),

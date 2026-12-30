@@ -34,6 +34,7 @@ pub use nexus_test::load_test_config;
 pub use nexus_test::omicron_dev_setup_with_config;
 pub use starter::ControlPlaneStarter;
 pub use starter::ControlPlaneTestContextSledAgent;
+pub use starter::SimSledSize;
 pub use starter::register_test_producer;
 pub use starter::start_oximeter;
 pub use starter::start_producer_server;

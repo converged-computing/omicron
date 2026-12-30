@@ -412,6 +412,7 @@ impl<N: NexusServer> ControlPlaneTestContext<N> {
             sim_mode,
             cpu_family,
             SledRole::Gimlet,
+            crate::starter::SimSledSize::default(),
             &self.first_sled_agent().simulated_upstairs,
             nexus_registration,
         )
@@ -891,9 +892,11 @@ pub fn load_test_config() -> NexusConfig {
 pub async fn omicron_dev_setup_with_config<N: NexusServer>(
     config: &mut NexusConfig,
     extra_sled_agents: u16,
+    sled_size: crate::starter::SimSledSize,
     gateway_config_file: Utf8PathBuf,
 ) -> Result<ControlPlaneTestContext<N>> {
-    let starter = ControlPlaneStarter::<N>::new("omicron-dev", config);
+    let mut starter = ControlPlaneStarter::<N>::new("omicron-dev", config);
+    starter.set_sled_size(sled_size);
 
     let log = &starter.logctx.log;
     slog::debug!(log, "Ensuring seed tarball exists");

@@ -561,9 +561,10 @@ impl SledAgent {
         } = instance;
         let spec = vmm_spec.0.clone();
         // respond with a fake 500 level failure if asked to ensure an instance
-        // with more than 16 CPUs.
+        // with more CPUs than the sled has hardware threads (16 unless the
+        // sled was given another size).
         let ncpus = spec.board.cpus;
-        if ncpus > 16 {
+        if u32::from(ncpus) > self.config.hardware.hardware_threads {
             return Err(HttpError::for_internal_error(
                 "could not allocate an instance: ran out of CPUs!".to_owned(),
             ));
