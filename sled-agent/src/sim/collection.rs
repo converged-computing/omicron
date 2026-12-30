@@ -104,6 +104,11 @@ impl<S: Simulatable> SimObject<S> {
         let action = self.object.request_transition(&target)?;
         if old_gen == self.object.generation() {
             info!(self.log, "noop transition"; "target" => ?target);
+            // The request may still have queued a transition without
+            // changing the object: an instance that is starting and is asked
+            // to run. The background task has to hear of that too, or with
+            // automatic simulation the instance never leaves "starting".
+            self.notify_if_transition_pending();
             return Ok(None);
         }
 
@@ -134,6 +139,14 @@ impl<S: Simulatable> SimObject<S> {
         //     nice if the returned error type were implemented in a way that we
         //     could identify this case at compile time (e.g., using an enum),
         //     but that's not currently the case.
+        self.notify_if_transition_pending();
+
+        Ok(dropped)
+    }
+
+    /// Wakes the background task, if there is one and a transition is
+    /// pending. See `transition()` for why a failed send is not an error.
+    fn notify_if_transition_pending(&mut self) {
         if self.object.desired().is_some() {
             if let Some(ref mut tx) = self.channel_tx {
                 let result = tx.try_send(());
@@ -143,8 +156,6 @@ impl<S: Simulatable> SimObject<S> {
                 }
             }
         }
-
-        Ok(dropped)
     }
 
     fn transition_finish(&mut self) {
@@ -464,6 +475,9 @@ mod test {
         let dropped = instance.transition(VmmStateRequested::Running).unwrap();
         assert!(dropped.is_none());
         assert!(instance.object.desired().is_some());
+        // The background task is told of the queued transition, so that with
+        // automatic simulation the instance goes on to run.
+        assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
 
         // The VMM should still be Starting and its generation should not have
