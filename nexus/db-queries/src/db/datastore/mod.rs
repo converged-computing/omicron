@@ -138,6 +138,7 @@ mod silo_user;
 pub mod sled;
 mod sled_expunge_request;
 mod sled_instance;
+pub mod sled_scheduler;
 mod snapshot;
 mod ssh_key;
 mod support_bundle;
@@ -307,6 +308,9 @@ pub struct DataStore {
     // This is passed in so that nexus-db-model and this crate don't perform
     // unnecessary rebuilds if the underlying Git commit changes. See #10692.
     git_version: GitVersion,
+    // Chooses the sled for a new VMM among those that may take it. Behind a
+    // lock so that it can be set on a datastore that is already shared.
+    sled_scheduler: std::sync::RwLock<Arc<dyn sled_scheduler::SledScheduler>>,
 }
 
 // The majority of `DataStore`'s methods live in our submodules as a concession
@@ -331,7 +335,24 @@ impl DataStore {
             transaction_retry_producer: crate::transaction_retry::Producer::new(
             ),
             git_version,
+            sled_scheduler: std::sync::RwLock::new(Arc::new(
+                sled_scheduler::RandomScheduler,
+            )),
         }
+    }
+
+    /// The scheduler that chooses the sled for a new VMM.
+    pub fn sled_scheduler(&self) -> Arc<dyn sled_scheduler::SledScheduler> {
+        Arc::clone(&self.sled_scheduler.read().unwrap())
+    }
+
+    /// Replaces the scheduler that chooses the sled for a new VMM. VMMs
+    /// already placed are not moved.
+    pub fn set_sled_scheduler(
+        &self,
+        scheduler: Arc<dyn sled_scheduler::SledScheduler>,
+    ) {
+        *self.sled_scheduler.write().unwrap() = scheduler;
     }
 
     /// Constructs a new Datastore object.

@@ -2,7 +2,15 @@ WITH
   sled_targets
     AS (
       SELECT
-        sled.id AS sled_id
+        sled.id AS sled_id,
+        sled.usable_hardware_threads AS usable_hardware_threads,
+        CAST(COALESCE(sum(CAST(sled_resource_vmm.hardware_threads AS INT8)), 0) AS INT8)
+          AS reserved_hardware_threads,
+        sled.usable_physical_ram AS usable_physical_ram,
+        CAST(COALESCE(sum(CAST(sled_resource_vmm.rss_ram AS INT8)), 0) AS INT8) AS reserved_rss_ram,
+        sled.reservoir_size AS reservoir_size,
+        CAST(COALESCE(sum(CAST(sled_resource_vmm.reservoir_ram AS INT8)), 0) AS INT8)
+          AS reserved_reservoir_ram
       FROM
         sled
         JOIN rendezvous_sled_bp_availability AS sled_bp_avail ON
@@ -89,7 +97,15 @@ WITH
   sleds_with_space
     AS (
       SELECT
-        s.sled_id, a.policy AS a_policy, aa.policy AS aa_policy
+        s.sled_id,
+        a.policy AS a_policy,
+        aa.policy AS aa_policy,
+        s.usable_hardware_threads,
+        s.reserved_hardware_threads,
+        s.usable_physical_ram,
+        s.reserved_rss_ram,
+        s.reservoir_size,
+        s.reserved_reservoir_ram
       FROM
         sled_targets AS s
         LEFT JOIN a_policy_and_sleds AS a ON a.sled_id = s.sled_id
@@ -98,11 +114,44 @@ WITH
   sleds_without_space
     AS (
       SELECT
-        sled_id, policy AS a_policy, NULL AS aa_policy
+        sled_id,
+        policy AS a_policy,
+        NULL AS aa_policy,
+        CAST(NULL AS INT8) AS usable_hardware_threads,
+        CAST(NULL AS INT8) AS reserved_hardware_threads,
+        CAST(NULL AS INT8) AS usable_physical_ram,
+        CAST(NULL AS INT8) AS reserved_rss_ram,
+        CAST(NULL AS INT8) AS reservoir_size,
+        CAST(NULL AS INT8) AS reserved_reservoir_ram
       FROM
         a_policy_and_sleds
       WHERE
         a_policy_and_sleds.sled_id NOT IN (SELECT sled_id FROM sleds_with_space)
     )
-SELECT sled_id, true, a_policy, aa_policy FROM sleds_with_space
-UNION SELECT sled_id, false, a_policy, aa_policy FROM sleds_without_space
+SELECT
+  sled_id,
+  true,
+  a_policy,
+  aa_policy,
+  usable_hardware_threads,
+  reserved_hardware_threads,
+  usable_physical_ram,
+  reserved_rss_ram,
+  reservoir_size,
+  reserved_reservoir_ram
+FROM
+  sleds_with_space
+UNION
+  SELECT
+    sled_id,
+    false,
+    a_policy,
+    aa_policy,
+    usable_hardware_threads,
+    reserved_hardware_threads,
+    usable_physical_ram,
+    reserved_rss_ram,
+    reservoir_size,
+    reserved_reservoir_ram
+  FROM
+    sleds_without_space

@@ -4,6 +4,7 @@
 
 //! Implementation of queries for affinity groups
 
+use crate::db::datastore::sled_scheduler::SledCandidate;
 use crate::db::model::Resources;
 use crate::db::model::SledResourceVmm;
 use crate::db::raw_query_builder::QueryBuilder;
@@ -117,11 +118,38 @@ pub(crate) struct SledFindTargetsRow {
     pub(crate) affinity_policy: Option<AffinityPolicy>,
     /// The anti-affinity policy of the sled.
     pub(crate) anti_affinity_policy: Option<AffinityPolicy>,
+    /// What the sled has and what is reserved on it, not counting this
+    /// allocation. These are set when `is_candidate` is true and are what a
+    /// sled scheduler is given to choose by.
+    usable_hardware_threads: Option<i64>,
+    reserved_hardware_threads: Option<i64>,
+    usable_physical_ram: Option<i64>,
+    reserved_rss_ram: Option<i64>,
+    reservoir_size: Option<i64>,
+    reserved_reservoir_ram: Option<i64>,
 }
 
 impl SledFindTargetsRow {
     pub(crate) fn sled_id(&self) -> SledUuid {
         self.sled_id.into()
+    }
+
+    /// The sled as a sled scheduler sees it.
+    ///
+    /// Every candidate row carries these amounts. A row that is not a
+    /// candidate may not, and an amount it lacks is given as zero.
+    pub(crate) fn candidate(&self) -> SledCandidate {
+        SledCandidate {
+            sled_id: self.sled_id(),
+            usable_hardware_threads: self.usable_hardware_threads.unwrap_or(0),
+            reserved_hardware_threads: self
+                .reserved_hardware_threads
+                .unwrap_or(0),
+            usable_physical_ram: self.usable_physical_ram.unwrap_or(0),
+            reserved_rss_ram: self.reserved_rss_ram.unwrap_or(0),
+            reservoir_size: self.reservoir_size.unwrap_or(0),
+            reserved_reservoir_ram: self.reserved_reservoir_ram.unwrap_or(0),
+        }
     }
 }
 
@@ -135,6 +163,12 @@ pub(crate) type SledFindTargetsSqlRow = (
     sql_types::Bool,
     sql_types::Nullable<AffinityPolicyEnum>,
     sql_types::Nullable<AffinityPolicyEnum>,
+    sql_types::Nullable<sql_types::BigInt>,
+    sql_types::Nullable<sql_types::BigInt>,
+    sql_types::Nullable<sql_types::BigInt>,
+    sql_types::Nullable<sql_types::BigInt>,
+    sql_types::Nullable<sql_types::BigInt>,
+    sql_types::Nullable<sql_types::BigInt>,
 );
 
 /// Return all possible Sleds where we might perform allocation
@@ -145,6 +179,8 @@ pub(crate) type SledFindTargetsSqlRow = (
 /// - A bool indicating whether the sled is a candidate for the allocation
 /// - Affinity Policy
 /// - Anti-Affinity Policy
+/// - For a candidate, what the sled has and what is already reserved on it
+///   (hardware threads, physical RAM, reservoir RAM)
 ///
 /// Generally, we'd like to only return sleds where an allocation of [Resources]
 /// could fit. However, we also need to observe all affinity groups, in case
@@ -163,7 +199,14 @@ pub fn sled_find_targets_query(
     query.sql(
         "
         WITH sled_targets AS (
-            SELECT sled.id as sled_id
+            SELECT
+                sled.id as sled_id,
+                sled.usable_hardware_threads as usable_hardware_threads,
+                CAST(COALESCE(SUM(CAST(sled_resource_vmm.hardware_threads AS INT8)), 0) AS INT8) as reserved_hardware_threads,
+                sled.usable_physical_ram as usable_physical_ram,
+                CAST(COALESCE(SUM(CAST(sled_resource_vmm.rss_ram AS INT8)), 0) AS INT8) as reserved_rss_ram,
+                sled.reservoir_size as reservoir_size,
+                CAST(COALESCE(SUM(CAST(sled_resource_vmm.reservoir_ram AS INT8)), 0) AS INT8) as reserved_reservoir_ram
             FROM sled
             JOIN rendezvous_sled_bp_availability AS sled_bp_avail
             ON sled_bp_avail.sled_id = sled.id
@@ -267,7 +310,13 @@ pub fn sled_find_targets_query(
             SELECT
                 s.sled_id,
                 a.policy as a_policy,
-                aa.policy as aa_policy
+                aa.policy as aa_policy,
+                s.usable_hardware_threads,
+                s.reserved_hardware_threads,
+                s.usable_physical_ram,
+                s.reserved_rss_ram,
+                s.reservoir_size,
+                s.reserved_reservoir_ram
             FROM
                 sled_targets s
                 LEFT JOIN a_policy_and_sleds a ON a.sled_id = s.sled_id
@@ -283,7 +332,13 @@ pub fn sled_find_targets_query(
             SELECT
                 sled_id,
                 policy as a_policy,
-                NULL as aa_policy
+                NULL as aa_policy,
+                CAST(NULL AS INT8) as usable_hardware_threads,
+                CAST(NULL AS INT8) as reserved_hardware_threads,
+                CAST(NULL AS INT8) as usable_physical_ram,
+                CAST(NULL AS INT8) as reserved_rss_ram,
+                CAST(NULL AS INT8) as reservoir_size,
+                CAST(NULL AS INT8) as reserved_reservoir_ram
             FROM
                 a_policy_and_sleds
             WHERE
@@ -297,9 +352,19 @@ pub fn sled_find_targets_query(
     // - What affinity/anti-affinity policies apply
     query.sql(
         "
-        SELECT sled_id, TRUE, a_policy, aa_policy FROM sleds_with_space
+        SELECT
+            sled_id, TRUE, a_policy, aa_policy,
+            usable_hardware_threads, reserved_hardware_threads,
+            usable_physical_ram, reserved_rss_ram,
+            reservoir_size, reserved_reservoir_ram
+        FROM sleds_with_space
         UNION
-        SELECT sled_id, FALSE, a_policy, aa_policy FROM sleds_without_space
+        SELECT
+            sled_id, FALSE, a_policy, aa_policy,
+            usable_hardware_threads, reserved_hardware_threads,
+            usable_physical_ram, reserved_rss_ram,
+            reservoir_size, reserved_reservoir_ram
+        FROM sleds_without_space
     ",
     );
 

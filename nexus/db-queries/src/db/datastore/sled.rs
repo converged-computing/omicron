@@ -6,6 +6,10 @@
 
 use super::DataStore;
 use super::SQL_BATCH_SIZE;
+use super::sled_scheduler;
+use super::sled_scheduler::SledCandidate;
+use super::sled_scheduler::SledScheduler;
+use super::sled_scheduler::SledSchedulerRequest;
 use crate::authz;
 use crate::context::OpContext;
 use crate::db;
@@ -81,6 +85,7 @@ use sled_hardware_types::BaseboardId;
 use slog::Logger;
 use slog_error_chain::InlineErrorChain;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use strum::IntoEnumIterator;
@@ -213,6 +218,8 @@ enum SledReservationTransactionError {
 
 #[derive(Debug, Default)]
 struct SledTargetSets {
+    // What the sled scheduler is told of each sled in "targets".
+    candidates: HashMap<SledUuid, SledCandidate>,
     targets: HashSet<SledUuid>,
     banned: HashSet<SledUuid>,
     unpreferred: HashSet<SledUuid>,
@@ -231,6 +238,8 @@ fn classify_sled_targets(
         let sled_id = row.sled_id();
 
         if row.is_candidate {
+            sets.candidates.insert(sled_id, row.candidate());
+
             // If there is a Some list of sleds to select from, only add
             // this target if it is in that list. A None list means that any
             // sled could be a target.
@@ -366,8 +375,19 @@ fn classify_sled_targets(
 // - If Targets isn't empty, pick a target from it.
 // - If Unpreferred isn't empty, pick a target from it.
 // - Fail, no targets are available.
-fn pick_sled_reservation_target(
+//
+// # The sled scheduler
+//
+// Wherever the logic above says "pick a target from it", the choice among the
+// sleds of that set is the sled scheduler's (see `sled_scheduler`). The rules
+// and the order of the sets are not: the scheduler is only shown the set a
+// target is to come from.
+#[allow(clippy::too_many_arguments)]
+async fn pick_sled_reservation_target(
     log: &Logger,
+    scheduler: &dyn SledScheduler,
+    request: &SledSchedulerRequest,
+    candidates: &HashMap<SledUuid, SledCandidate>,
     targets: &HashSet<SledUuid>,
     banned: &HashSet<SledUuid>,
     unpreferred: &HashSet<SledUuid>,
@@ -421,22 +441,96 @@ fn pick_sled_reservation_target(
     let both = preferred.intersection(&unpreferred).cloned().collect();
 
     // Grab a preferred target (which isn't also unpreferred) if one exists.
-    if let Some(target) = preferred.difference(&both).cloned().next() {
+    let preferred: HashSet<_> = preferred.difference(&both).cloned().collect();
+    if let Some(target) =
+        schedule_sled(log, scheduler, request, candidates, &preferred).await
+    {
         return Ok(target);
     }
     unpreferred = unpreferred.difference(&both).cloned().collect();
     targets = targets.difference(&unpreferred).cloned().collect();
 
     // Grab a target which not in the unpreferred set, if one exists.
-    if let Some(target) = targets.iter().cloned().next() {
+    if let Some(target) =
+        schedule_sled(log, scheduler, request, candidates, &targets).await
+    {
         return Ok(target);
     }
 
     // Grab a target from the unpreferred set, if one exists.
-    if let Some(target) = unpreferred.iter().cloned().next() {
+    if let Some(target) =
+        schedule_sled(log, scheduler, request, candidates, &unpreferred).await
+    {
         return Ok(target);
     }
     return Err(SledReservationError::NotFound);
+}
+
+// Asks the sled scheduler for one of "sleds". Returns None if there are none.
+//
+// The scheduler is given the sleds in order of id, so that a scheduler that
+// is deterministic gives the same answer for the same rack. If the scheduler
+// fails, or its answer is not one of the sleds it was given, a sled is taken at
+// random, as it would be without a scheduler.
+async fn schedule_sled(
+    log: &Logger,
+    scheduler: &dyn SledScheduler,
+    request: &SledSchedulerRequest,
+    candidates: &HashMap<SledUuid, SledCandidate>,
+    sleds: &HashSet<SledUuid>,
+) -> Option<SledUuid> {
+    let mut choices: Vec<SledCandidate> = sleds
+        .iter()
+        .map(|sled_id| {
+            // Every target is a candidate row of the query and so is in
+            // "candidates"; a sled that is not is offered with nothing known
+            // of it rather than left out.
+            candidates.get(sled_id).cloned().unwrap_or(SledCandidate {
+                sled_id: *sled_id,
+                usable_hardware_threads: 0,
+                reserved_hardware_threads: 0,
+                usable_physical_ram: 0,
+                reserved_rss_ram: 0,
+                reservoir_size: 0,
+                reserved_reservoir_ram: 0,
+            })
+        })
+        .collect();
+    if choices.is_empty() {
+        return None;
+    }
+    choices.sort_by_key(|c| c.sled_id);
+
+    let started = std::time::Instant::now();
+    let answer = scheduler.choose(request, &choices).await;
+    let elapsed_us = started.elapsed().as_micros();
+    match answer {
+        Ok(chosen) if sleds.contains(&chosen) => {
+            info!(
+                log,
+                "sled scheduler chose a sled";
+                "scheduler" => scheduler.name(),
+                "sled_id" => %chosen,
+                "choices" => choices.len(),
+                "elapsed_us" => elapsed_us,
+            );
+            return Some(chosen);
+        }
+        Ok(chosen) => warn!(
+            log,
+            "sled scheduler chose a sled it was not offered; \
+             taking one at random";
+            "scheduler" => scheduler.name(),
+            "chosen" => %chosen,
+        ),
+        Err(error) => warn!(
+            log,
+            "sled scheduler failed; taking a sled at random";
+            "scheduler" => scheduler.name(),
+            "error" => format!("{error:#}"),
+        ),
+    }
+    Some(sled_scheduler::random_candidate(&choices))
 }
 
 /// A local storage disk that needs a dataset allocation.
@@ -1540,11 +1634,23 @@ impl DataStore {
             mut unpreferred,
             required,
             mut preferred,
+            candidates,
         } = classify_sled_targets(
             possible_sleds,
             maybe_must_use_sleds.as_ref(),
             maybe_must_not_use_sleds,
         );
+
+        // The scheduler that chooses among the sleds, and what it is told of
+        // the request. One scheduler serves every attempt of this
+        // reservation, even if the datastore is given another meanwhile.
+        let scheduler = self.sled_scheduler();
+        let request = SledSchedulerRequest {
+            instance_id,
+            hardware_threads: i64::from(resources.hardware_threads.0),
+            rss_ram: resources.rss_ram.into(),
+            reservoir_ram: resources.reservoir_ram.into(),
+        };
 
         // Prior to R18, all Disks using the encrypted local storage dataset
         // should have been deleted, and we will be revisiting how to do
@@ -1602,12 +1708,16 @@ impl DataStore {
             // saw in the database.
             let sled_target = pick_sled_reservation_target(
                 &opctx.log,
+                scheduler.as_ref(),
+                &request,
+                &candidates,
                 &sled_targets,
                 &banned,
                 &unpreferred,
                 &required,
                 &preferred,
-            )?;
+            )
+            .await?;
 
             info!(&log, "trying sled target {sled_target}");
 
@@ -3710,6 +3820,298 @@ pub(in crate::db::datastore) mod test {
         );
 
         Ok(result)
+    }
+
+    // Sled schedulers
+    //
+    // These place instances through the database with a scheduler other than
+    // the default and check where they land.
+
+    // Reserves a sled for each of "count" new instances that belong to no
+    // group, and returns how many landed on each sled.
+    async fn reserve_many(
+        opctx: &OpContext,
+        datastore: &DataStore,
+        count: usize,
+    ) -> std::collections::BTreeMap<SledUuid, usize> {
+        let mut placed = std::collections::BTreeMap::new();
+        for _ in 0..count {
+            let resource =
+                create_instance_reservation(datastore, opctx, &Instance::new())
+                    .await
+                    .expect("Should have succeeded allocation");
+            *placed.entry(resource.sled_id()).or_insert(0) += 1;
+        }
+        placed
+    }
+
+    // A scheduler that records what it is offered and answers as it is told:
+    // the sled it was given, or the first candidate if it was given none.
+    #[derive(Debug, Default)]
+    struct RecordingScheduler {
+        answer: Option<SledUuid>,
+        offered: std::sync::Mutex<Vec<Vec<SledCandidate>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SledScheduler for RecordingScheduler {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn choose(
+            &self,
+            _request: &SledSchedulerRequest,
+            candidates: &[SledCandidate],
+        ) -> anyhow::Result<SledUuid> {
+            self.offered.lock().unwrap().push(candidates.to_vec());
+            Ok(self.answer.unwrap_or(candidates[0].sled_id))
+        }
+    }
+
+    // The least-reserved scheduler puts each instance on the emptiest sled,
+    // so eight instances over four sleds are two a sled.
+    #[tokio::test]
+    async fn sled_scheduler_least_reserved_spreads() {
+        let logctx =
+            dev::test_setup_log("sled_scheduler_least_reserved_spreads");
+        let db = TestDatabase::new_with_datastore(&logctx.log).await;
+        let (opctx, datastore) = (db.opctx(), db.datastore());
+
+        const SLED_COUNT: usize = 4;
+        let sleds = create_sleds(&opctx, &datastore, SLED_COUNT).await;
+        datastore.set_sled_scheduler(std::sync::Arc::new(
+            sled_scheduler::LeastReservedScheduler,
+        ));
+
+        let placed = reserve_many(&opctx, &datastore, 2 * SLED_COUNT).await;
+        assert_eq!(placed.len(), sleds.len(), "every sled should be used");
+        assert!(
+            placed.values().all(|&count| count == 2),
+            "every sled should hold two instances: {placed:?}"
+        );
+
+        db.terminate().await;
+        logctx.cleanup_successful();
+    }
+
+    // The most-reserved scheduler puts each instance on the fullest sled with
+    // room: it fills one sled before it starts the next.
+    #[tokio::test]
+    async fn sled_scheduler_most_reserved_packs() {
+        let logctx = dev::test_setup_log("sled_scheduler_most_reserved_packs");
+        let db = TestDatabase::new_with_datastore(&logctx.log).await;
+        let (opctx, datastore) = (db.opctx(), db.datastore());
+
+        const SLED_COUNT: usize = 4;
+        let _sleds = create_sleds(&opctx, &datastore, SLED_COUNT).await;
+        datastore.set_sled_scheduler(std::sync::Arc::new(
+            sled_scheduler::MostReservedScheduler,
+        ));
+
+        // Each instance takes one hardware thread, so a sled holds this many.
+        let per_sled = usize::try_from(
+            test_sled_resources().usable_hardware_threads
+                / small_resource_request().hardware_threads.0,
+        )
+        .unwrap();
+        assert!(per_sled >= 2);
+
+        // One sled's worth and one more instance: a full sled and one
+        // instance on a second, with the other sleds empty.
+        let placed = reserve_many(&opctx, &datastore, per_sled + 1).await;
+        let mut counts: Vec<usize> = placed.values().copied().collect();
+        counts.sort();
+        assert_eq!(counts, [1, per_sled], "placed: {placed:?}");
+
+        db.terminate().await;
+        logctx.cleanup_successful();
+    }
+
+    // A scheduler that fails does not fail the reservation: a sled is taken
+    // at random among those with room.
+    #[tokio::test]
+    async fn sled_scheduler_that_fails_is_replaced_by_a_random_sled() {
+        #[derive(Debug)]
+        struct FailingScheduler;
+
+        #[async_trait::async_trait]
+        impl SledScheduler for FailingScheduler {
+            fn name(&self) -> &'static str {
+                "failing"
+            }
+
+            async fn choose(
+                &self,
+                _request: &SledSchedulerRequest,
+                _candidates: &[SledCandidate],
+            ) -> anyhow::Result<SledUuid> {
+                anyhow::bail!("this scheduler always fails")
+            }
+        }
+
+        let logctx = dev::test_setup_log(
+            "sled_scheduler_that_fails_is_replaced_by_a_random_sled",
+        );
+        let db = TestDatabase::new_with_datastore(&logctx.log).await;
+        let (opctx, datastore) = (db.opctx(), db.datastore());
+
+        const SLED_COUNT: usize = 3;
+        let sleds = create_sleds(&opctx, &datastore, SLED_COUNT).await;
+        datastore.set_sled_scheduler(std::sync::Arc::new(FailingScheduler));
+
+        let placed = reserve_many(&opctx, &datastore, 4).await;
+        assert_eq!(placed.values().sum::<usize>(), 4);
+        assert!(
+            placed.keys().all(|id| sleds.iter().any(|sled| sled.id() == *id)),
+            "placed: {placed:?}"
+        );
+
+        db.terminate().await;
+        logctx.cleanup_successful();
+    }
+
+    // A scheduler chooses within the affinity rules and not against them: the
+    // most-reserved scheduler would put every instance on one sled, and the
+    // members of an anti-affinity group with policy "fail" still get a sled
+    // each.
+    #[tokio::test]
+    async fn sled_scheduler_stays_within_anti_affinity() {
+        let logctx =
+            dev::test_setup_log("sled_scheduler_stays_within_anti_affinity");
+        let db = TestDatabase::new_with_datastore(&logctx.log).await;
+        let (opctx, datastore) = (db.opctx(), db.datastore());
+        let (authz_project, _project) =
+            create_project(&opctx, &datastore, "project").await;
+
+        const SLED_COUNT: usize = 4;
+        let _sleds = create_sleds(&opctx, &datastore, SLED_COUNT).await;
+        datastore.set_sled_scheduler(std::sync::Arc::new(
+            sled_scheduler::MostReservedScheduler,
+        ));
+
+        let groups = [Group {
+            affinity: Affinity::Negative,
+            name: "anti-affinity",
+            policy: affinity::AffinityPolicy::Fail,
+        }];
+        let all_groups =
+            AllGroups::create(&opctx, &datastore, &authz_project, &groups)
+                .await;
+
+        let mut used = BTreeSet::new();
+        for _ in 0..3 {
+            let resource = Instance::new()
+                .group("anti-affinity")
+                .add_to_groups_and_reserve(&opctx, &datastore, &all_groups)
+                .await
+                .expect("Should have succeeded allocation");
+            assert!(
+                used.insert(resource.sled_id()),
+                "two members of the group share sled {}",
+                resource.sled_id()
+            );
+        }
+
+        // An instance outside the group is packed onto a sled in use.
+        let placed = reserve_many(&opctx, &datastore, 1).await;
+        let sled = placed.keys().next().unwrap();
+        assert!(used.contains(sled), "{sled} was empty; used: {used:?}");
+
+        db.terminate().await;
+        logctx.cleanup_successful();
+    }
+
+    // A scheduler is told what each sled has and what is reserved on it, and
+    // is offered the sleds in order of id.
+    #[tokio::test]
+    async fn sled_scheduler_is_told_what_is_reserved() {
+        let logctx =
+            dev::test_setup_log("sled_scheduler_is_told_what_is_reserved");
+        let db = TestDatabase::new_with_datastore(&logctx.log).await;
+        let (opctx, datastore) = (db.opctx(), db.datastore());
+
+        const SLED_COUNT: usize = 3;
+        let sleds = create_sleds(&opctx, &datastore, SLED_COUNT).await;
+
+        // Two instances on one sled, placed with the default scheduler.
+        let busy = sleds[1].id();
+        for _ in 0..2 {
+            create_instance_reservation(
+                &datastore,
+                &opctx,
+                &Instance::new().sled(busy),
+            )
+            .await
+            .expect("Should have succeeded allocation");
+        }
+
+        let scheduler = std::sync::Arc::new(RecordingScheduler::default());
+        datastore.set_sled_scheduler(scheduler.clone());
+        reserve_many(&opctx, &datastore, 1).await;
+
+        let offered = scheduler.offered.lock().unwrap();
+        assert_eq!(offered.len(), 1, "the scheduler is asked once");
+        let candidates = &offered[0];
+        assert_eq!(candidates.len(), SLED_COUNT);
+        assert!(candidates.is_sorted_by_key(|c| c.sled_id));
+
+        let request = small_resource_request();
+        let sled_resources = test_sled_resources();
+        for candidate in candidates {
+            let instances = if candidate.sled_id == busy { 2 } else { 0 };
+            assert_eq!(
+                candidate.usable_hardware_threads,
+                i64::from(sled_resources.usable_hardware_threads)
+            );
+            assert_eq!(
+                candidate.reserved_hardware_threads,
+                instances * i64::from(request.hardware_threads.0)
+            );
+            assert_eq!(
+                candidate.reservoir_size,
+                i64::from(ByteCount::from(sled_resources.reservoir_size))
+            );
+            assert_eq!(
+                candidate.reserved_reservoir_ram,
+                instances * i64::from(request.reservoir_ram)
+            );
+            assert_eq!(
+                candidate.reserved_rss_ram,
+                instances * i64::from(request.rss_ram)
+            );
+        }
+
+        db.terminate().await;
+        logctx.cleanup_successful();
+    }
+
+    // A scheduler that names a sled it was not offered is not obeyed: the
+    // instance is placed on one of the sleds that were.
+    #[tokio::test]
+    async fn sled_scheduler_answer_must_be_a_candidate() {
+        let logctx =
+            dev::test_setup_log("sled_scheduler_answer_must_be_a_candidate");
+        let db = TestDatabase::new_with_datastore(&logctx.log).await;
+        let (opctx, datastore) = (db.opctx(), db.datastore());
+
+        const SLED_COUNT: usize = 2;
+        let sleds = create_sleds(&opctx, &datastore, SLED_COUNT).await;
+        datastore.set_sled_scheduler(std::sync::Arc::new(RecordingScheduler {
+            answer: Some(SledUuid::new_v4()),
+            ..Default::default()
+        }));
+
+        let placed = reserve_many(&opctx, &datastore, 4).await;
+        let known: BTreeSet<_> = sleds.iter().map(|sled| sled.id()).collect();
+        assert!(
+            placed.keys().all(|sled| known.contains(sled)),
+            "an instance was placed on a sled that does not exist: {placed:?}"
+        );
+        assert_eq!(placed.values().sum::<usize>(), 4);
+
+        db.terminate().await;
+        logctx.cleanup_successful();
     }
 
     // Anti-Affinity, Policy = Fail

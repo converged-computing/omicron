@@ -100,6 +100,10 @@ url = "postgresql://root@[::1]:32221/omicron?sslmode=disable"
 # IPv4 subnetwork. This size allows for ~60 hosts.
 max_vpc_ipv4_subnet_prefix = 26
 
+# The sled scheduler, which chooses the sled for a new VMM among those with
+# room for it: "random" (the default), "least-reserved" or "most-reserved".
+# sled_scheduler = "random"
+
 # Configuration for interacting with the dataplane daemon
 [dendrite.switch0]
 address = "[::1]:12224"

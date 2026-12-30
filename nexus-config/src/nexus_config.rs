@@ -299,6 +299,7 @@ pub struct MgdConfig {
 struct UnvalidatedTunables {
     max_vpc_ipv4_subnet_prefix: u8,
     load_timeout: Option<std::time::Duration>,
+    sled_scheduler: Option<String>,
 }
 
 /// Whether HTTP clients for external services permit requests to loopback
@@ -363,6 +364,13 @@ pub struct Tunables {
     ///
     /// If "None", nexus loops forever during initialization.
     pub load_timeout: Option<std::time::Duration>,
+
+    /// The name of the sled scheduler, which chooses the sled a new VMM is
+    /// placed on among those with room for it.
+    ///
+    /// If "None", the default scheduler is used, which takes a sled at
+    /// random. Nexus does not start if it has no scheduler of this name.
+    pub sled_scheduler: Option<String>,
 }
 
 // Convert from the unvalidated tunables, verifying each parameter as needed.
@@ -374,6 +382,7 @@ impl TryFrom<UnvalidatedTunables> for Tunables {
         Ok(Tunables {
             max_vpc_ipv4_subnet_prefix: unvalidated.max_vpc_ipv4_subnet_prefix,
             load_timeout: unvalidated.load_timeout,
+            sled_scheduler: unvalidated.sled_scheduler,
         })
     }
 }
@@ -410,6 +419,7 @@ impl Default for Tunables {
         Tunables {
             max_vpc_ipv4_subnet_prefix: MAX_VPC_IPV4_SUBNET_PREFIX_LENGTH,
             load_timeout: None,
+            sled_scheduler: None,
         }
     }
 }
@@ -1380,6 +1390,7 @@ mod test {
             address = "[::1]:9000"
             [tunables]
             max_vpc_ipv4_subnet_prefix = 27
+            sled_scheduler = "least-reserved"
             [deployment]
             id = "28b90dc4-c22a-65ba-f49a-f051fe01208f"
             rack_id = "38b90dc4-c22a-65ba-f49a-f051fe01208f"
@@ -1579,7 +1590,8 @@ mod test {
                     schema: None,
                     tunables: Tunables {
                         max_vpc_ipv4_subnet_prefix: 27,
-                        load_timeout: None
+                        load_timeout: None,
+                        sled_scheduler: Some("least-reserved".to_string()),
                     },
                     dendrite: HashMap::from([(
                         SwitchSlot::Switch0,

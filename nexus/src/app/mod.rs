@@ -393,6 +393,23 @@ impl Nexus {
         );
         db_datastore.register_producers(producer_registry);
 
+        // The sled scheduler chooses the sled for each new VMM. Without a
+        // name the datastore keeps its default, a sled at random.
+        if let Some(name) = &config.pkg.tunables.sled_scheduler {
+            let scheduler =
+                db::datastore::sled_scheduler::sled_scheduler_by_name(name)
+                    .ok_or_else(|| {
+                        format!(
+                            "no sled scheduler named {name:?} in this build \
+                         (it has: {})",
+                            db::datastore::sled_scheduler::SLED_SCHEDULER_NAMES
+                                .join(", "),
+                        )
+                    })?;
+            info!(log, "sled scheduler set"; "scheduler" => scheduler.name());
+            db_datastore.set_sled_scheduler(scheduler);
+        }
+
         let my_sec_id = db::SecId::from(config.deployment.id);
         let sec_store = Arc::new(db::CockroachDbSecStore::new(
             my_sec_id,
