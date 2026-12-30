@@ -22,6 +22,7 @@ const_format.workspace = true
 diesel.workspace = true
 diesel-dtrace.workspace = true
 dropshot.workspace = true
+flux-sched-rs = { workspace = true, optional = true }
 futures.workspace = true
 hex.workspace = true
 iddqd.workspace = true
@@ -101,6 +102,9 @@ testing = [
     "nexus-reconfigurator-planning",
     "omicron-test-utils",
 ]
+# Enable the sled scheduler that asks Fluxion. It links libreapi_cli of
+# flux-sched, which must be installed (see the flux-sched-rs crate).
+fluxion = ["dep:flux-sched-rs"]
 
 [dev-dependencies]
 assert_matches.workspace = true

@@ -3928,6 +3928,56 @@ pub(in crate::db::datastore) mod test {
         logctx.cleanup_successful();
     }
 
+    // The Fluxion scheduler with policy "low" takes the first sled with room
+    // in order of sled id: two sleds' worth of instances fill the two sleds
+    // with the lowest ids and leave the others empty. With "high" it is the
+    // two with the highest ids.
+    #[cfg(feature = "fluxion")]
+    #[tokio::test]
+    async fn sled_scheduler_fluxion_fills_sleds_in_order() {
+        use sled_scheduler::fluxion::FluxionPolicy;
+        use sled_scheduler::fluxion::FluxionScheduler;
+
+        let logctx =
+            dev::test_setup_log("sled_scheduler_fluxion_fills_sleds_in_order");
+        let db = TestDatabase::new_with_datastore(&logctx.log).await;
+        let (opctx, datastore) = (db.opctx(), db.datastore());
+
+        const SLED_COUNT: usize = 6;
+        let sleds = create_sleds(&opctx, &datastore, SLED_COUNT).await;
+        let mut sled_ids: Vec<SledUuid> =
+            sleds.iter().map(|sled| sled.id()).collect();
+        sled_ids.sort();
+
+        let per_sled = usize::try_from(
+            test_sled_resources().usable_hardware_threads
+                / small_resource_request().hardware_threads.0,
+        )
+        .unwrap();
+
+        datastore.set_sled_scheduler(std::sync::Arc::new(
+            FluxionScheduler::new(FluxionPolicy::Low),
+        ));
+        let placed = reserve_many(&opctx, &datastore, 2 * per_sled).await;
+        let expected: std::collections::BTreeMap<SledUuid, usize> =
+            sled_ids[..2].iter().map(|&id| (id, per_sled)).collect();
+        assert_eq!(placed, expected, "low fills the lowest ids first");
+
+        datastore.set_sled_scheduler(std::sync::Arc::new(
+            FluxionScheduler::new(FluxionPolicy::High),
+        ));
+        let placed = reserve_many(&opctx, &datastore, 2 * per_sled).await;
+        let expected: std::collections::BTreeMap<SledUuid, usize> = sled_ids
+            [SLED_COUNT - 2..]
+            .iter()
+            .map(|&id| (id, per_sled))
+            .collect();
+        assert_eq!(placed, expected, "high fills the highest ids first");
+
+        db.terminate().await;
+        logctx.cleanup_successful();
+    }
+
     // A scheduler that fails does not fail the reservation: a sled is taken
     // at random among those with room.
     #[tokio::test]

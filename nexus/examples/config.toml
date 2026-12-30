@@ -101,7 +101,8 @@ url = "postgresql://root@[::1]:32221/omicron?sslmode=disable"
 max_vpc_ipv4_subnet_prefix = 26
 
 # The sled scheduler, which chooses the sled for a new VMM among those with
-# room for it: "random" (the default), "least-reserved" or "most-reserved".
+# room for it: "random" (the default), "least-reserved" or "most-reserved",
+# and in a build with the "fluxion" feature "fluxion-low" or "fluxion-high".
 # sled_scheduler = "random"
 
 # Configuration for interacting with the dataplane daemon

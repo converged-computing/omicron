@@ -4150,6 +4150,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux-sched-rs"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ff66b62bacb74ab07fde9e2257047483f65cc6b389f69a29a2b392fe1d80ccc"
+
+[[package]]
 name = "fm-sim"
 version = "0.1.0"
 dependencies = [
@@ -7786,6 +7792,7 @@ dependencies = [
  "dropshot",
  "ereport-types",
  "expectorate",
+ "flux-sched-rs",
  "fmd-adm-sys",
  "futures",
  "gateway-client",

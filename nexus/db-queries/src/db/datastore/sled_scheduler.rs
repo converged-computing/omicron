@@ -17,6 +17,13 @@
 //! and it is not asked about a sled that an affinity rule forbids, so a
 //! scheduler cannot overcommit a sled or break a rule. It keeps no state: all
 //! it knows of the rack arrives with each call.
+//!
+//! The schedulers here need nothing but the candidates. [`fluxion`] has one
+//! that hands the choice to the Fluxion graph scheduler; it is built only
+//! with the `fluxion` feature because it links a library of flux-sched.
+
+#[cfg(feature = "fluxion")]
+pub mod fluxion;
 
 use async_trait::async_trait;
 use omicron_uuid_kinds::InstanceUuid;
@@ -157,8 +164,19 @@ pub(crate) fn random_candidate(candidates: &[SledCandidate]) -> SledUuid {
 }
 
 /// The names [`sled_scheduler_by_name`] knows.
+#[cfg(not(feature = "fluxion"))]
 pub const SLED_SCHEDULER_NAMES: &[&str] =
     &["random", "least-reserved", "most-reserved"];
+
+/// The names [`sled_scheduler_by_name`] knows.
+#[cfg(feature = "fluxion")]
+pub const SLED_SCHEDULER_NAMES: &[&str] = &[
+    "random",
+    "least-reserved",
+    "most-reserved",
+    "fluxion-low",
+    "fluxion-high",
+];
 
 /// The scheduler of this name, if this build has one.
 pub fn sled_scheduler_by_name(name: &str) -> Option<Arc<dyn SledScheduler>> {
@@ -166,6 +184,14 @@ pub fn sled_scheduler_by_name(name: &str) -> Option<Arc<dyn SledScheduler>> {
         "random" => Some(Arc::new(RandomScheduler)),
         "least-reserved" => Some(Arc::new(LeastReservedScheduler)),
         "most-reserved" => Some(Arc::new(MostReservedScheduler)),
+        #[cfg(feature = "fluxion")]
+        "fluxion-low" => Some(Arc::new(fluxion::FluxionScheduler::new(
+            fluxion::FluxionPolicy::Low,
+        ))),
+        #[cfg(feature = "fluxion")]
+        "fluxion-high" => Some(Arc::new(fluxion::FluxionScheduler::new(
+            fluxion::FluxionPolicy::High,
+        ))),
         _ => None,
     }
 }
